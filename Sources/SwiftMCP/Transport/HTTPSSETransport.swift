@@ -101,6 +101,12 @@ public final class HTTPSSETransport: Transport, MCPTransport, Service, MCPHTTPEn
     /// `Origin` header (curl, native clients) always pass.
     public var allowedOrigins: Set<String>?
 
+    /// Inspects every inbound request before route matching — MCP, legacy SSE, OAuth, OpenAPI, custom
+    /// routes and the OPTIONS preflight alike. Return a response to answer with it instead of routing;
+    /// return `nil` to continue. Runs before the `allowedOrigins` check. Set before `start()`.
+    public typealias RequestGate = @Sendable (HTTPRequest) async -> EngineResponse?
+    public var requestGate: RequestGate?
+
     /// Defines the available keep-alive modes for maintaining connections.
     public enum KeepAliveMode: Sendable {
         case none
@@ -251,6 +257,10 @@ public final class HTTPSSETransport: Transport, MCPTransport, Service, MCPHTTPEn
 
     /// Route and dispatch one request, returning the response the adapter writes.
     public func handle(head: HTTPRequest, bodyStream: AsyncStream<Data>) async -> EngineResponse {
+        if let requestGate, let rejection = await requestGate(head) {
+            return rejection
+        }
+
         let uri = head.path ?? "/"
         let (path, queryParams) = Self.parseURI(uri)
 
