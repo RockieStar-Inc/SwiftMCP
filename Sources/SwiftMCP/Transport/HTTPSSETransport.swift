@@ -107,6 +107,14 @@ public final class HTTPSSETransport: Transport, MCPTransport, Service, MCPHTTPEn
     public typealias RequestGate = @Sendable (HTTPRequest) async -> EngineResponse?
     public var requestGate: RequestGate?
 
+    /// Controls whether inbound bearer tokens are bound to `Session` with a 24-hour expiry and
+    /// compared per session on later requests. Set `false` when `requestGate` owns authorization.
+    public var sessionBearerBinding: Bool = true
+
+    /// The raw `Authorization` header of the inbound HTTP request currently being dispatched,
+    /// or `nil` outside an HTTP request or when no `Authorization` header was sent.
+    @TaskLocal public static var currentAuthorizationHeader: String?
+
     /// Defines the available keep-alive modes for maintaining connections.
     public enum KeepAliveMode: Sendable {
         case none
@@ -291,8 +299,11 @@ public final class HTTPSSETransport: Transport, MCPTransport, Service, MCPHTTPEn
             pathParams: routeMatch.pathParams, queryParams: queryParams
         )
 
+        let authorizationHeader = head.headerFields[.authorization]
         do {
-            let response = try await routeMatch.route.handler(self, request)
+            let response = try await Self.$currentAuthorizationHeader.withValue(authorizationHeader) {
+                try await routeMatch.route.handler(self, request)
+            }
             return Self.engineResponse(from: response)
         } catch {
             logger.error("Route handler error: \(error)")

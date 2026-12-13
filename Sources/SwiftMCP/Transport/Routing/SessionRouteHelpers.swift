@@ -131,6 +131,9 @@ extension HTTPSSETransport {
     }
 
     func bindBearerTokenIfNeeded(_ token: String?, to sessionID: UUID) async {
+        guard sessionBearerBinding else {
+            return
+        }
         guard let token else {
             return
         }

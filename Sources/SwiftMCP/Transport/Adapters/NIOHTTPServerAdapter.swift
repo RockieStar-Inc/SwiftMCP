@@ -135,6 +135,7 @@ final class NIOHTTPServerAdapter: @unchecked Sendable {
 /// HTTP/1 `HTTPRequestHead` values before `HTTP1ToHTTPServerCodec` normalizes them.
 ///
 /// Answers `400 Bad Request` and closes the connection when a request carries:
+/// - no `Host` header field on HTTP/1.1 (HTTP/1.0 without `Host` stays allowed),
 /// - more than one `Host` header field,
 /// - an empty `Host` header field, or
 /// - an absolute-form request target (`scheme://authority/...`) whose authority differs
@@ -144,36 +145,34 @@ final class HTTP1RequestTargetAndHostValidator: ChannelInboundHandler, @unchecke
     typealias InboundOut = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
-    private var rejectingCurrentRequest = false
+    /// Terminal latch set once a 400 close has started, so pipelined requests arriving in the
+    /// same read buffer never slip past to downstream handlers before the channel closes.
+    private var isClosing = false
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard !isClosing else {
+            return
+        }
         let part = unwrapInboundIn(data)
         switch part {
         case .head(let head):
             if let reason = Self.validationFailureReason(for: head) {
-                rejectingCurrentRequest = true
+                isClosing = true
                 writeBadRequestAndClose(reason: reason, context: context)
                 return
             }
-            rejectingCurrentRequest = false
             context.fireChannelRead(data)
 
-        case .body:
-            if !rejectingCurrentRequest {
-                context.fireChannelRead(data)
-            }
-
-        case .end:
-            if rejectingCurrentRequest {
-                rejectingCurrentRequest = false
-            } else {
-                context.fireChannelRead(data)
-            }
+        case .body, .end:
+            context.fireChannelRead(data)
         }
     }
 
     internal static func validationFailureReason(for head: HTTPRequestHead) -> String? {
         let hostValues = head.headers["Host"]
+        if head.version == .http1_1 && hostValues.isEmpty {
+            return "Missing Host header on HTTP/1.1 request."
+        }
         if hostValues.count > 1 {
             return "Multiple Host headers are not allowed."
         }
@@ -232,11 +231,12 @@ final class HTTP1RequestTargetAndHostValidator: ChannelInboundHandler, @unchecke
         var buffer = context.channel.allocator.buffer(capacity: bodyBytes.count)
         buffer.writeBytes(bodyBytes)
 
+        let channel = context.channel
         context.write(wrapOutboundOut(.head(responseHead)), promise: nil)
         context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
         let closeFuture = context.writeAndFlush(wrapOutboundOut(.end(nil)))
         closeFuture.whenComplete { _ in
-            context.close(promise: nil)
+            channel.close(promise: nil)
         }
     }
 }

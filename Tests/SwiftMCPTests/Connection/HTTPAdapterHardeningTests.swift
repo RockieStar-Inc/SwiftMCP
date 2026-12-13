@@ -90,6 +90,22 @@ struct HTTPAdapterHardeningTests {
         )
         #expect(HTTP1RequestTargetAndHostValidator.validationFailureReason(for: matchingAbsolute) == nil)
 
+        let missingHostHTTP11 = HTTPRequestHead(
+            version: .http1_1,
+            method: .GET,
+            uri: "/mcp",
+            headers: HTTPHeaders()
+        )
+        #expect(HTTP1RequestTargetAndHostValidator.validationFailureReason(for: missingHostHTTP11) != nil)
+
+        let missingHostHTTP10 = HTTPRequestHead(
+            version: .http1_0,
+            method: .GET,
+            uri: "/mcp",
+            headers: HTTPHeaders()
+        )
+        #expect(HTTP1RequestTargetAndHostValidator.validationFailureReason(for: missingHostHTTP10) == nil)
+
         let originFormWithURLQuery = HTTPRequestHead(
             version: .http1_1,
             method: .GET,
@@ -124,6 +140,10 @@ struct HTTPAdapterHardeningTests {
                 "GET /ok HTTP/1.1\r\nHost: \r\nHost: 127.0.0.1:\(port)\r\n\r\n"
             ),
             (
+                "missing Host on HTTP/1.1",
+                "GET /ok HTTP/1.1\r\n\r\n"
+            ),
+            (
                 "mismatched absolute-form target",
                 "GET http://evil.example/ok HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
             )
@@ -134,6 +154,15 @@ struct HTTPAdapterHardeningTests {
             #expect(reply.hasPrefix("HTTP/1.1 400 "), "Expected 400 for \(name), got: \(reply.prefix(80))")
             #expect(reply.lowercased().contains("connection: close"), "Expected Connection: close for \(name)")
         }
+
+        // HTTP/1.0 without Host remains allowed.
+        let http10NoHost = try await sendRawLoopback(
+            port: port,
+            name: "http10NoHost",
+            rawRequest: "GET /ok HTTP/1.0\r\n\r\n",
+            expectClose: false
+        )
+        #expect(http10NoHost.hasPrefix("HTTP/1.0 200 ") || http10NoHost.hasPrefix("HTTP/1.1 200 "))
 
         // Valid origin-form and matching absolute-form both reach the route.
         let validOrigin = try await sendRawLoopback(
@@ -151,6 +180,114 @@ struct HTTPAdapterHardeningTests {
             expectClose: false
         )
         #expect(validAbsolute.hasPrefix("HTTP/1.1 200 "))
+    }
+
+    @Test("Pipelined bad + good requests in one write yield only one 400 response, EOF, and never reach handler")
+    func pipelinedBadThenGoodNeverReachesEngine() async throws {
+        let transport = HTTPSSETransport(server: Calculator(), host: "127.0.0.1", port: 0)
+        let okHits = HTTPTransportBox(0)
+        transport.addRoute(.get, "/ok", handler: { _ in
+            okHits.modify { $0 += 1 }
+            return HTTPRouteResponse(status: .ok, body: Data("reached-ok".utf8))
+        })
+        try await transport.start()
+        defer { Task { try? await transport.stop() } }
+        let port = transport.port
+
+        let pipelined =
+            "GET /ok HTTP/1.1\r\nHost: \r\n\r\n"
+            + "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
+        let reply = try await sendRawLoopback(
+            port: port,
+            name: "pipelinedBadThenGood",
+            rawRequest: pipelined,
+            expectClose: true
+        )
+
+        #expect(reply.hasPrefix("HTTP/1.1 400 "))
+        #expect(!reply.contains("HTTP/1.1 200"))
+        #expect(!reply.contains("reached-ok"))
+        #expect(okHits.value == 0)
+    }
+
+    // MARK: - C1: sessionBearerBinding opt-out and currentAuthorizationHeader TaskLocal
+
+    @Test("sessionBearerBinding = false skips token binding, 24h expiry, and authorizationHandler")
+    func sessionBearerBindingOptOutSkipsExpiryAndAuthHandler() async throws {
+        let transport = HTTPSSETransport(server: Calculator())
+        transport.sessionBearerBinding = false
+        let authHandlerCalls = HTTPTransportBox(0)
+        transport.authorizationHandler = { _ in
+            authHandlerCalls.modify { $0 += 1 }
+            return .unauthorized("should not be invoked")
+        }
+        let adapter = InMemoryHTTPServerAdapter(engine: transport)
+
+        var initHeaders: HTTPFields = [
+            .accept: "application/json, text/event-stream",
+            .contentType: "application/json",
+            .authorization: "Bearer launch-key"
+        ]
+        let initBody = try HTTPTransportTestHelpers.encode(HTTPTransportTestHelpers.initializeRequest())
+        let initExchange = await adapter.send(method: .post, path: "/mcp", headerFields: initHeaders, body: initBody)
+        #expect(initExchange.status == .ok)
+        let sessionIDString = try #require(initExchange.headerFields[.mcpSessionID])
+        let sessionUUID = try #require(UUID(uuidString: sessionIDString))
+        let session = try #require(await transport.sessionManager.existingSession(id: sessionUUID))
+        #expect(await session.accessToken == nil)
+
+        // Even if a session has a stored expired token, sessionBearerBinding = false ignores it.
+        await session.setAccessToken("stale-token")
+        await session.setAccessTokenExpiry(Date.distantPast)
+
+        initHeaders[.mcpSessionID] = sessionIDString
+        let pingBody = try HTTPTransportTestHelpers.encode(.request(id: 2, method: "ping"))
+        let pingExchange = await adapter.send(method: .post, path: "/mcp", headerFields: initHeaders, body: pingBody)
+        #expect(pingExchange.status == .ok)
+        #expect(authHandlerCalls.value == 0)
+    }
+
+    @Test("sessionBearerBinding = true (default) preserves upstream 24h expiry enforcement")
+    func sessionBearerBindingDefaultEnforcesExpiry() async throws {
+        let transport = HTTPSSETransport(server: Calculator())
+        let adapter = InMemoryHTTPServerAdapter(engine: transport)
+
+        var headers: HTTPFields = [
+            .accept: "application/json, text/event-stream",
+            .contentType: "application/json",
+            .authorization: "Bearer launch-key"
+        ]
+        let initBody = try HTTPTransportTestHelpers.encode(HTTPTransportTestHelpers.initializeRequest())
+        let initExchange = await adapter.send(method: .post, path: "/mcp", headerFields: headers, body: initBody)
+        #expect(initExchange.status == .ok)
+        let sessionIDString = try #require(initExchange.headerFields[.mcpSessionID])
+        let sessionUUID = try #require(UUID(uuidString: sessionIDString))
+        let session = try #require(await transport.sessionManager.existingSession(id: sessionUUID))
+        #expect(await session.accessToken == "launch-key")
+
+        await session.setAccessTokenExpiry(Date.distantPast)
+        headers[.mcpSessionID] = sessionIDString
+        let pingBody = try HTTPTransportTestHelpers.encode(.request(id: 2, method: "ping"))
+        let pingExchange = await adapter.send(method: .post, path: "/mcp", headerFields: headers, body: pingBody)
+        #expect(pingExchange.status == .unauthorized)
+    }
+
+    @Test("HTTPSSETransport.currentAuthorizationHeader exposes the active request Authorization header")
+    func currentAuthorizationHeaderTaskLocal() async throws {
+        let transport = HTTPSSETransport(server: Calculator())
+        transport.sessionBearerBinding = false
+        let captured = HTTPTransportBox<[String?]>([])
+        transport.addRoute(.get, "/auth-echo", handler: { _ in
+            let header = HTTPSSETransport.currentAuthorizationHeader
+            captured.modify { $0.append(header) }
+            return HTTPRouteResponse(status: .ok, body: Data("ok".utf8))
+        })
+        let adapter = InMemoryHTTPServerAdapter(engine: transport)
+
+        _ = await adapter.send(method: .get, path: "/auth-echo", headerFields: [.authorization: "bearer tok-abc"])
+        _ = await adapter.send(method: .get, path: "/auth-echo")
+
+        #expect(captured.value == ["bearer tok-abc", nil])
     }
 
     private func sendRawLoopback(

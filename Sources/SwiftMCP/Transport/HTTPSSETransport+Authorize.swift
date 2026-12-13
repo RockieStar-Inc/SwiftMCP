@@ -5,6 +5,10 @@ extension HTTPSSETransport {
     /// Perform authorization using either the OAuth configuration or the
     /// synchronous ``authorizationHandler`` closure.
     func authorize(_ token: String?, sessionID: UUID?) async -> AuthorizationResult {
+        guard sessionBearerBinding else {
+            return .authorized
+        }
+
         // Check for JWE tokens first (5 segments: header.encrypted_key.iv.ciphertext.tag)
         if let jweResult = checkJWERejection(token: token) {
             return jweResult
@@ -66,6 +70,9 @@ extension HTTPSSETransport {
         sessionID: UUID,
         session: Session
     ) async -> AuthorizationResult {
+        guard sessionBearerBinding else {
+            return .authorized
+        }
         if let stored = await session.accessToken {
             if stored == token, (await session.accessTokenExpiry ?? Date.distantFuture) > Date() {
                 return .authorized
