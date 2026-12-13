@@ -52,11 +52,22 @@ public struct HTTPRouteRequest<Body: Sendable>: Sendable {
 	// MARK: - Convenience
 
 	/// Extracts the Bearer token from the Authorization header, if present.
+	///
+	/// Auth-scheme matching is case-insensitive per RFC 9110 §11.1, requiring a single ASCII space
+	/// after `Bearer` and a non-empty token with no whitespace.
 	public var bearerToken: String? {
 		guard let auth = headerFields[.authorization] else { return nil }
-		let prefix = "Bearer "
-		guard auth.hasPrefix(prefix) else { return nil }
-		return String(auth.dropFirst(prefix.count))
+		let bytes = Array(auth.utf8)
+		guard bytes.count > 7, bytes[6] == 0x20 else { return nil }
+		for (actual, expected) in zip(bytes[0..<6], "bearer".utf8) {
+			let lowered = (actual >= 0x41 && actual <= 0x5A) ? (actual | 0x20) : actual
+			if lowered != expected { return nil }
+		}
+		let tokenBytes = bytes[7...]
+		guard !tokenBytes.contains(where: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A }) else {
+			return nil
+		}
+		return String(decoding: tokenBytes, as: UTF8.self)
 	}
 
 	/// Extracts the session ID from the `Mcp-Session-Id` header, if present.

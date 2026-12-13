@@ -47,6 +47,11 @@ final class NIOHTTPServerAdapter: @unchecked Sendable {
                 channel.pipeline.configureHTTPServerPipeline().flatMap {
                     channel.pipeline.addHandler(HTTPLogger())
                 }.flatMap {
+                    // Reject malformed HTTP/1 Host headers and mismatched absolute-form
+                    // request targets (RFC 9112 §3.2) before HTTP1ToHTTPServerCodec lifts
+                    // Host into `:authority`.
+                    channel.pipeline.addHandler(HTTP1RequestTargetAndHostValidator())
+                }.flatMap {
                     // Translate NIO's HTTP/1 request/response parts to and from
                     // swift-http-types so the channel handler works in
                     // HTTPRequest / HTTPResponse / HTTPFields directly.
@@ -123,6 +128,116 @@ final class NIOHTTPServerAdapter: @unchecked Sendable {
         }
         logger.error("\(errorMessage)")
         return TransportError.bindingFailed(errorMessage)
+    }
+}
+
+/// Validates RFC 9112 §3.2 `Host` header and absolute-form request-target invariants on raw
+/// HTTP/1 `HTTPRequestHead` values before `HTTP1ToHTTPServerCodec` normalizes them.
+///
+/// Answers `400 Bad Request` and closes the connection when a request carries:
+/// - more than one `Host` header field,
+/// - an empty `Host` header field, or
+/// - an absolute-form request target (`scheme://authority/...`) whose authority differs
+///   (case-insensitively) from `Host`.
+final class HTTP1RequestTargetAndHostValidator: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = HTTPServerRequestPart
+    typealias InboundOut = HTTPServerRequestPart
+    typealias OutboundOut = HTTPServerResponsePart
+
+    private var rejectingCurrentRequest = false
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let part = unwrapInboundIn(data)
+        switch part {
+        case .head(let head):
+            if let reason = Self.validationFailureReason(for: head) {
+                rejectingCurrentRequest = true
+                writeBadRequestAndClose(reason: reason, context: context)
+                return
+            }
+            rejectingCurrentRequest = false
+            context.fireChannelRead(data)
+
+        case .body:
+            if !rejectingCurrentRequest {
+                context.fireChannelRead(data)
+            }
+
+        case .end:
+            if rejectingCurrentRequest {
+                rejectingCurrentRequest = false
+            } else {
+                context.fireChannelRead(data)
+            }
+        }
+    }
+
+    internal static func validationFailureReason(for head: HTTPRequestHead) -> String? {
+        let hostValues = head.headers["Host"]
+        if hostValues.count > 1 {
+            return "Multiple Host headers are not allowed."
+        }
+        if let firstHost = hostValues.first,
+           firstHost.trimmingCharacters(in: .whitespaces).isEmpty {
+            return "Empty Host header is not allowed."
+        }
+        if let targetAuthority = absoluteFormAuthority(from: head.uri) {
+            guard let firstHost = hostValues.first else {
+                return "Absolute-form request target requires a matching Host header."
+            }
+            let normalizedHost = firstHost.trimmingCharacters(in: .whitespaces).lowercased()
+            if targetAuthority.lowercased() != normalizedHost {
+                return "Request target authority does not match Host header."
+            }
+        }
+        return nil
+    }
+
+    /// Extracts the authority component from an absolute-form request target (`scheme://authority...`),
+    /// returning `nil` for origin-form (`/path`) and asterisk-form (`*`) targets.
+    internal static func absoluteFormAuthority(from uri: String) -> String? {
+        guard let schemeRange = uri.range(of: "://") else {
+            return nil
+        }
+        let scheme = uri[..<schemeRange.lowerBound]
+        guard let first = scheme.utf8.first,
+              (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) else {
+            return nil
+        }
+        let validScheme = scheme.utf8.allSatisfy { byte in
+            (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || (byte >= 0x30 && byte <= 0x39)
+                || byte == 0x2B // +
+                || byte == 0x2D // -
+                || byte == 0x2E // .
+        }
+        guard validScheme else { return nil }
+
+        let remainder = uri[schemeRange.upperBound...]
+        if let end = remainder.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            return String(remainder[..<end])
+        }
+        return String(remainder)
+    }
+
+    private func writeBadRequestAndClose(reason: String, context: ChannelHandlerContext) {
+        let bodyBytes = Array(reason.utf8)
+        var headers = HTTPHeaders()
+        headers.add(name: "Content-Type", value: "text/plain; charset=utf-8")
+        headers.add(name: "Content-Length", value: "\(bodyBytes.count)")
+        headers.add(name: "Connection", value: "close")
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .badRequest, headers: headers)
+
+        var buffer = context.channel.allocator.buffer(capacity: bodyBytes.count)
+        buffer.writeBytes(bodyBytes)
+
+        context.write(wrapOutboundOut(.head(responseHead)), promise: nil)
+        context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        let closeFuture = context.writeAndFlush(wrapOutboundOut(.end(nil)))
+        closeFuture.whenComplete { _ in
+            context.close(promise: nil)
+        }
     }
 }
 

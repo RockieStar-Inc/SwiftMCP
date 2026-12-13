@@ -24,6 +24,48 @@ final class HTTPLogger: ChannelDuplexHandler, @unchecked Sendable {
     internal var currentResponseBody = ""
     internal var isSSEConnection = false
 
+    internal static let redactedHeaderNames: Set<String> = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie"
+    ]
+
+    internal static func formatHeaders(_ headers: HTTPHeaders) -> String {
+        var result = ""
+        for header in headers {
+            let value = redactedHeaderNames.contains(header.name.lowercased()) ? "<redacted>" : header.value
+            result += "\(header.name): \(value)\n"
+        }
+        return result
+    }
+
+    internal static func formatRequest(head: HTTPRequestHead, body: String) -> String {
+        var log = "\(head.method) \(head.uri) HTTP/\(head.version.major).\(head.version.minor)\n"
+        log += formatHeaders(head.headers)
+        log += "\n"
+        if !body.isEmpty {
+            log += body + "\n"
+        }
+        return log
+    }
+
+    internal static func formatResponseHead(_ head: HTTPResponseHead) -> String {
+        let httpVersion = "HTTP/\(head.version.major).\(head.version.minor)"
+        var log = "\(httpVersion) \(head.status.code) \(head.status.reasonPhrase)\n"
+        log += formatHeaders(head.headers)
+        log += "\n"
+        return log
+    }
+
+    internal static func formatResponse(head: HTTPResponseHead, body: String) -> String {
+        var log = formatResponseHead(head)
+        if !body.isEmpty {
+            log += body + "\n"
+        }
+        return log
+    }
+
     /// Log incoming requests and forward them to the next handler
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let reqPart = unwrapInboundIn(data)
@@ -66,10 +108,7 @@ final class HTTPLogger: ChannelDuplexHandler, @unchecked Sendable {
             case .head(let head):
                 // For SSE connections, only log the initial response headers
                 if isSSEConnection {
-                    let httpVersion = "HTTP/\(head.version.major).\(head.version.minor)"
-                    var log = "\(httpVersion) \(head.status.code) \(head.status.reasonPhrase)\n"
-                    head.headers.forEach { log += "\($0.name): \($0.value)\n" }
-                    log += "\n"
+                    let log = Self.formatResponseHead(head)
                     sseLogger.info("Connection Established:\n\(log)")
                 } else {
                     // Log previous response if exists
@@ -108,29 +147,13 @@ final class HTTPLogger: ChannelDuplexHandler, @unchecked Sendable {
 
     internal func logCurrentRequest() {
         guard let head = currentRequestHead else { return }
-
-        var log = "\(head.method) \(head.uri) HTTP/\(head.version.major).\(head.version.minor)\n"
-        head.headers.forEach { log += "\($0.name): \($0.value)\n" }
-        log += "\n"  // Empty line after headers
-
-        if !currentRequestBody.isEmpty {
-            log += currentRequestBody + "\n"
-        }
-
+        let log = Self.formatRequest(head: head, body: currentRequestBody)
         httpLogger.trace("\(log)")
     }
 
     internal func logCurrentResponse() {
         guard let head = currentResponseHead else { return }
-
-        var log = "HTTP/\(head.version.major).\(head.version.minor) \(head.status.code) \(head.status.reasonPhrase)\n"
-        head.headers.forEach { log += "\($0.name): \($0.value)\n" }
-        log += "\n"  // Empty line after headers
-
-        if !currentResponseBody.isEmpty {
-            log += currentResponseBody + "\n"
-        }
-
+        let log = Self.formatResponse(head: head, body: currentResponseBody)
         httpLogger.trace("\(log)")
     }
 
