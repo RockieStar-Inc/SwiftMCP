@@ -231,6 +231,8 @@ struct HTTPAdapterHardeningTests {
         let initBody = try HTTPTransportTestHelpers.encode(HTTPTransportTestHelpers.initializeRequest())
         let initExchange = await adapter.send(method: .post, path: "/mcp", headerFields: initHeaders, body: initBody)
         #expect(initExchange.status == .ok)
+        let initText = await drainSSE(initExchange.body)
+        #expect(initText.contains("serverInfo"))
         let sessionIDString = try #require(initExchange.headerFields[.mcpSessionID])
         let sessionUUID = try #require(UUID(uuidString: sessionIDString))
         let session = try #require(await transport.sessionManager.existingSession(id: sessionUUID))
@@ -244,6 +246,8 @@ struct HTTPAdapterHardeningTests {
         let pingBody = try HTTPTransportTestHelpers.encode(.request(id: 2, method: "ping"))
         let pingExchange = await adapter.send(method: .post, path: "/mcp", headerFields: initHeaders, body: pingBody)
         #expect(pingExchange.status == .ok)
+        let pingText = await drainSSE(pingExchange.body)
+        #expect(pingText.contains("\"id\":2"))
         #expect(authHandlerCalls.value == 0)
     }
 
@@ -260,6 +264,8 @@ struct HTTPAdapterHardeningTests {
         let initBody = try HTTPTransportTestHelpers.encode(HTTPTransportTestHelpers.initializeRequest())
         let initExchange = await adapter.send(method: .post, path: "/mcp", headerFields: headers, body: initBody)
         #expect(initExchange.status == .ok)
+        let initText = await drainSSE(initExchange.body)
+        #expect(initText.contains("serverInfo"))
         let sessionIDString = try #require(initExchange.headerFields[.mcpSessionID])
         let sessionUUID = try #require(UUID(uuidString: sessionIDString))
         let session = try #require(await transport.sessionManager.existingSession(id: sessionUUID))
@@ -270,6 +276,13 @@ struct HTTPAdapterHardeningTests {
         let pingBody = try HTTPTransportTestHelpers.encode(.request(id: 2, method: "ping"))
         let pingExchange = await adapter.send(method: .post, path: "/mcp", headerFields: headers, body: pingBody)
         #expect(pingExchange.status == .unauthorized)
+    }
+
+    private func drainSSE(_ body: InMemoryHTTPServerAdapter.ExchangeBody) async -> String {
+        guard case .sse(let stream) = body else { return "" }
+        var data = Data()
+        for await chunk in stream { data.append(chunk) }
+        return String(bytes: data, encoding: .utf8) ?? ""
     }
 
     @Test("HTTPSSETransport.currentAuthorizationHeader exposes the active request Authorization header")
