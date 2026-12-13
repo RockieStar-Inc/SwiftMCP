@@ -130,7 +130,7 @@ struct HTTPAdapterHardeningTests {
         ]
 
         for (name, raw) in badRawRequests {
-            let reply = try await sendRawLoopback(port: port, rawRequest: raw)
+            let reply = try await sendRawLoopback(port: port, name: name, rawRequest: raw, expectClose: true)
             #expect(reply.hasPrefix("HTTP/1.1 400 "), "Expected 400 for \(name), got: \(reply.prefix(80))")
             #expect(reply.lowercased().contains("connection: close"), "Expected Connection: close for \(name)")
         }
@@ -138,30 +138,39 @@ struct HTTPAdapterHardeningTests {
         // Valid origin-form and matching absolute-form both reach the route.
         let validOrigin = try await sendRawLoopback(
             port: port,
-            rawRequest: "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
+            name: "validOrigin",
+            rawRequest: "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n",
+            expectClose: false
         )
         #expect(validOrigin.hasPrefix("HTTP/1.1 200 "))
 
         let validAbsolute = try await sendRawLoopback(
             port: port,
-            rawRequest: "GET http://LOCALHOST:\(port)/ok HTTP/1.1\r\nHost: localhost:\(port)\r\nConnection: close\r\n\r\n"
+            name: "validAbsolute",
+            rawRequest: "GET http://LOCALHOST:\(port)/ok HTTP/1.1\r\nHost: localhost:\(port)\r\nConnection: close\r\n\r\n",
+            expectClose: false
         )
         #expect(validAbsolute.hasPrefix("HTTP/1.1 200 "))
     }
 
-    private func sendRawLoopback(port: Int, rawRequest: String) async throws -> String {
+    private func sendRawLoopback(
+        port: Int,
+        name: String,
+        rawRequest: String,
+        expectClose: Bool
+    ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let fd = socket(AF_INET, SOCK_STREAM, 0)
-                guard fd >= 0 else {
-                    continuation.resume(throwing: TestError("socket() failed"))
+                let sock = socket(AF_INET, SOCK_STREAM, 0)
+                guard sock >= 0 else {
+                    continuation.resume(throwing: TestError("[\(name)] socket() failed"))
                     return
                 }
-                defer { close(fd) }
+                defer { close(sock) }
 
                 var timeout = timeval(tv_sec: 5, tv_usec: 0)
-                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-                _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                _ = setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                _ = setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
                 var addr = sockaddr_in()
                 addr.sin_family = sa_family_t(AF_INET)
@@ -170,11 +179,11 @@ struct HTTPAdapterHardeningTests {
 
                 let connected = withUnsafePointer(to: &addr) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
                 guard connected == 0 else {
-                    continuation.resume(throwing: TestError("connect() failed: \(errno)"))
+                    continuation.resume(throwing: TestError("[\(name)] connect() failed: \(errno)"))
                     return
                 }
 
@@ -183,35 +192,57 @@ struct HTTPAdapterHardeningTests {
                 while sent < bytes.count {
                     let count = bytes.withUnsafeBytes { rawBuf -> Int in
                         guard let base = rawBuf.baseAddress else { return -1 }
-                        return send(fd, base.advanced(by: sent), rawBuf.count - sent, 0)
+                        return send(sock, base.advanced(by: sent), rawBuf.count - sent, 0)
                     }
                     if count < 0 {
                         if errno == EINTR { continue }
-                        continuation.resume(throwing: TestError("send() failed: \(errno)"))
+                        continuation.resume(throwing: TestError("[\(name)] send() failed: \(errno)"))
                         return
                     }
                     sent += count
                 }
 
+                let delimiter = Data("\r\n\r\n".utf8)
                 var received = Data()
                 var chunk = [UInt8](repeating: 0, count: 4096)
                 while true {
                     let count = chunk.withUnsafeMutableBytes { rawBuf -> Int in
                         guard let base = rawBuf.baseAddress else { return -1 }
-                        return recv(fd, base, rawBuf.count, 0)
+                        return recv(sock, base, rawBuf.count, 0)
                     }
                     if count < 0 {
                         if errno == EINTR { continue }
-                        continuation.resume(throwing: TestError("recv() failed: \(errno)"))
+                        continuation.resume(throwing: TestError("[\(name)] recv() failed: \(errno) (got \(received.count) bytes)"))
                         return
                     }
                     if count == 0 { break }
                     received.append(contentsOf: chunk[..<count])
+                    if !expectClose, Self.hasCompleteHTTPResponse(received, delimiter: delimiter) {
+                        break
+                    }
                 }
 
-                continuation.resume(returning: String(decoding: received, as: UTF8.self))
+                continuation.resume(returning: String(bytes: received, encoding: .utf8) ?? "")
             }
         }
+    }
+
+    private static func hasCompleteHTTPResponse(_ data: Data, delimiter: Data) -> Bool {
+        guard let range = data.range(of: delimiter),
+              let head = String(bytes: data[..<range.lowerBound], encoding: .utf8) else {
+            return false
+        }
+        let bodyCount = data.count - range.upperBound
+        for line in head.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                let rawLength = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                if let expected = Int(rawLength) {
+                    return bodyCount >= expected
+                }
+            }
+        }
+        return false
     }
     #endif
 
